@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::context::JobContext;
+use crate::tools::builtin::{media_type_from_base64_data, minimax_image_generation_url};
 use crate::tools::builtin::path_utils::validate_path;
 use crate::tools::tool::{Tool, ToolError, ToolOutput};
 
@@ -42,6 +43,15 @@ impl ImageEditTool {
             client,
             base_dir,
         }
+    }
+
+    fn is_minimax_image_backend(&self) -> bool {
+        let base = self.api_base_url.to_ascii_lowercase();
+        let model = self.model.to_ascii_lowercase();
+        base.contains("minimax.io")
+            || base.contains("minimaxi.com")
+            || model == "image-01"
+            || model == "image-01-live"
     }
 
     /// Read binary image bytes from filesystem.
@@ -126,6 +136,14 @@ impl Tool for ImageEditTool {
 
         let media_type = super::media_type_from_path(image_path);
 
+        if self.is_minimax_image_backend() {
+            tracing::info!(
+                "MiniMax image edit fallback: current integration supports text-to-image only; \
+                 generating a new image from the prompt instead of editing the source image"
+            );
+            return self.fallback_generate(prompt, start).await;
+        }
+
         // Use multipart form for image edit API
         let url = format!(
             "{}/v1/images/edits",
@@ -204,6 +222,64 @@ impl ImageEditTool {
         prompt: &str,
         start: std::time::Instant,
     ) -> Result<ToolOutput, ToolError> {
+        if self.is_minimax_image_backend() {
+            let url = minimax_image_generation_url(&self.api_base_url);
+
+            let request_body = serde_json::json!({
+                "model": &self.model,
+                "prompt": prompt,
+                "aspect_ratio": "1:1",
+                "response_format": "base64"
+            });
+
+            let response = self
+                .client
+                .post(&url)
+                .bearer_auth(self.api_key.expose_secret())
+                .json(&request_body)
+                .send()
+                .await
+                .map_err(|e| {
+                    ToolError::ExecutionFailed(format!(
+                        "MiniMax fallback image generation failed: {e}"
+                    ))
+                })?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(ToolError::ExecutionFailed(format!(
+                    "MiniMax fallback generation API returned {status}: {body}"
+                )));
+            }
+
+            let resp: serde_json::Value = response.json().await.map_err(|e| {
+                ToolError::ExecutionFailed(format!(
+                    "Failed to parse MiniMax fallback response: {e}"
+                ))
+            })?;
+
+            let image_data = resp
+                .pointer("/data/image_base64/0")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ToolError::ExecutionFailed(
+                        "No image data in MiniMax fallback response".to_string(),
+                    )
+                })?;
+            let media_type = media_type_from_base64_data(image_data);
+
+            let sentinel = serde_json::json!({
+                "type": "image_generated",
+                "data": format!("data:{};base64,{}", media_type, image_data),
+                "media_type": media_type,
+                "prompt": prompt,
+                "note": "Generated new image (MiniMax image edit is not wired yet — source image was NOT used)"
+            });
+
+            return Ok(ToolOutput::text(sentinel.to_string(), start.elapsed()));
+        }
+
         let url = format!(
             "{}/v1/images/generations",
             self.api_base_url.trim_end_matches('/')
@@ -246,11 +322,12 @@ impl ImageEditTool {
             .ok_or_else(|| {
                 ToolError::ExecutionFailed("No image data in fallback response".to_string())
             })?;
+        let media_type = media_type_from_base64_data(image_data);
 
         let sentinel = serde_json::json!({
             "type": "image_generated",
-            "data": format!("data:image/png;base64,{}", image_data),
-            "media_type": "image/png",
+            "data": format!("data:{};base64,{}", media_type, image_data),
+            "media_type": media_type,
             "prompt": prompt,
             "note": "Generated new image (edit endpoint unavailable — source image was NOT used)"
         });

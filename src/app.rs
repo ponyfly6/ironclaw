@@ -500,8 +500,14 @@ impl AppBuilder {
                     .unwrap_or_else(|| self.config.llm.nearai.model.clone());
                 let models = vec![model_name.clone()];
                 let gen_model = crate::llm::image_models::suggest_image_model(&models)
-                    .unwrap_or("flux-1.1-pro")
-                    .to_string();
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::llm::image_models::default_image_generation_model_for_backend(
+                            &self.config.llm.backend,
+                        )
+                        .map(str::to_string)
+                    })
+                    .unwrap_or_else(|| "flux-1.1-pro".to_string());
                 tools.register_image_tools(api_base.clone(), api_key.clone(), gen_model, None);
 
                 // Check for vision models

@@ -8,6 +8,7 @@ const IMAGE_GEN_PATTERNS: &[&str] = &[
     "stable-diffusion",
     "sdxl",
     "imagen",
+    "image-01",
     "midjourney",
     "ideogram",
     "playground",
@@ -30,6 +31,7 @@ pub fn suggest_image_model(models: &[String]) -> Option<&str> {
         "stable-diffusion",
         "sdxl",
         "imagen",
+        "image-01",
     ];
     for priority in priorities {
         if let Some(model) = models.iter().find(|m| m.to_lowercase().contains(priority)) {
@@ -44,6 +46,15 @@ pub fn suggest_image_model(models: &[String]) -> Option<&str> {
             None
         }
     })
+}
+
+/// Suggest a provider-specific default image generation model when the active
+/// chat model is text-only and doesn't imply an image backend.
+pub fn default_image_generation_model_for_backend(backend: &str) -> Option<&'static str> {
+    match backend.to_ascii_lowercase().as_str() {
+        "minimax" | "mini_max" => Some("image-01"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -91,5 +102,24 @@ mod tests {
     fn returns_none_when_no_image_models() {
         let models = vec!["gpt-4o".to_string(), "claude-3-sonnet".to_string()];
         assert_eq!(suggest_image_model(&models), None);
+    }
+
+    #[test]
+    fn detects_minimax_image_models() {
+        assert!(is_image_generation_model("image-01"));
+        assert!(is_image_generation_model("image-01-live"));
+    }
+
+    #[test]
+    fn suggests_provider_default_for_minimax() {
+        assert_eq!(
+            default_image_generation_model_for_backend("minimax"),
+            Some("image-01")
+        );
+        assert_eq!(
+            default_image_generation_model_for_backend("mini_max"),
+            Some("image-01")
+        );
+        assert_eq!(default_image_generation_model_for_backend("openai"), None);
     }
 }

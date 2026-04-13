@@ -751,6 +751,8 @@ impl Turn {
             error: None,
             rationale: None,
             tool_call_id: None,
+            image_data_url: None,
+            image_path: None,
         });
     }
 
@@ -769,6 +771,8 @@ impl Turn {
             error: None,
             rationale,
             tool_call_id,
+            image_data_url: None,
+            image_path: None,
         });
     }
 
@@ -809,6 +813,40 @@ impl Turn {
             tracing::warn!(
                 tool_call_id = %tool_call_id,
                 "Tool result dropped: no matching or pending tool call"
+            );
+        }
+    }
+
+    /// Record generated image payload metadata by tool_call_id.
+    pub fn record_generated_image_for(
+        &mut self,
+        tool_call_id: &str,
+        data_url: String,
+        path: Option<String>,
+    ) {
+        if let Some(call) = self
+            .tool_calls
+            .iter_mut()
+            .find(|c| c.tool_call_id.as_deref() == Some(tool_call_id))
+        {
+            call.image_data_url = Some(data_url);
+            call.image_path = path;
+        } else if let Some(call) = self
+            .tool_calls
+            .iter_mut()
+            .find(|c| c.result.is_none() && c.error.is_none())
+        {
+            tracing::debug!(
+                tool_call_id = %tool_call_id,
+                fallback_tool = %call.name,
+                "image tool metadata tool_call_id not found, falling back to first pending call"
+            );
+            call.image_data_url = Some(data_url);
+            call.image_path = path;
+        } else {
+            tracing::warn!(
+                tool_call_id = %tool_call_id,
+                "Generated image metadata dropped: no matching or pending tool call"
             );
         }
     }
@@ -858,6 +896,12 @@ pub struct TurnToolCall {
     /// The tool_call_id from the LLM, for identity-based result matching.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Full data URL for generated images so the web UI can rehydrate history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    /// Optional persisted path for a generated image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
 }
 
 #[cfg(test)]

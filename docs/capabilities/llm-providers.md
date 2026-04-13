@@ -171,6 +171,10 @@ MINIMAX_API_KEY=...
 
 Available models: `MiniMax-M2.7` (default), `MiniMax-M2.7-highspeed`, `MiniMax-M2.5`, `MiniMax-M2.5-highspeed`
 
+When using IronClaw's built-in image generation tools with the MiniMax backend,
+the runtime switches to MiniMax's `image-01` model and calls the native
+`/v1/image_generation` API.
+
 To use the China mainland endpoint, set:
 
 ```env

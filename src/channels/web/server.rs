@@ -73,7 +73,10 @@ use crate::channels::web::handlers::skills::{
 use crate::channels::web::log_layer::LogBroadcaster;
 use crate::channels::web::sse::SseManager;
 use crate::channels::web::types::*;
-use crate::channels::web::util::{build_turns_from_db_messages, truncate_preview};
+use crate::channels::web::util::{
+    build_turns_from_db_messages, tool_generated_image_for_display,
+    tool_result_preview_for_display,
+};
 use crate::db::Database;
 use crate::extensions::ExtensionManager;
 use crate::orchestrator::job_manager::ContainerJobManager;
@@ -2773,19 +2776,30 @@ async fn chat_history_handler(
                 tool_calls: t
                     .tool_calls
                     .iter()
-                    .map(|tc| ToolCallInfo {
-                        name: tc.name.clone(),
-                        has_result: tc.result.is_some(),
-                        has_error: tc.error.is_some(),
-                        result_preview: tc.result.as_ref().map(|r| {
-                            let s = match r {
-                                serde_json::Value::String(s) => s.clone(),
-                                other => other.to_string(),
-                            };
-                            truncate_preview(&s, 500)
-                        }),
-                        error: tc.error.clone(),
-                        rationale: tc.rationale.clone(),
+                    .map(|tc| {
+                        let raw_result = tc.result.as_ref().map(|r| match r {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        });
+                        let derived_image = raw_result
+                            .as_deref()
+                            .and_then(|result| tool_generated_image_for_display(&tc.name, result));
+                        ToolCallInfo {
+                            name: tc.name.clone(),
+                            has_result: tc.result.is_some(),
+                            has_error: tc.error.is_some(),
+                            result_preview: raw_result.as_deref().map(|r| {
+                                tool_result_preview_for_display(&tc.name, r)
+                            }),
+                            image_data_url: tc.image_data_url.clone().or_else(|| {
+                                derived_image.as_ref().map(|image| image.data_url.clone())
+                            }),
+                            image_path: tc.image_path.clone().or_else(|| {
+                                derived_image.as_ref().and_then(|image| image.path.clone())
+                            }),
+                            error: tc.error.clone(),
+                            rationale: tc.rationale.clone(),
+                        }
                     })
                     .collect(),
                 narrative: t.narrative.clone(),

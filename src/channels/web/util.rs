@@ -9,17 +9,54 @@ pub fn tool_error_for_display(error: &str) -> String {
     ironclaw_safety::SafetyLayer::unwrap_tool_output(error).unwrap_or_else(|| error.to_string())
 }
 
+/// Convert stored tool results into compact UI previews.
+pub fn tool_result_preview_for_display(tool_name: &str, result: &str) -> String {
+    let unwrapped =
+        ironclaw_safety::SafetyLayer::unwrap_tool_output(result).unwrap_or_else(|| result.to_string());
+    crate::tools::execute::summarize_image_tool_result(tool_name, &unwrapped)
+        .unwrap_or_else(|| truncate_preview(result, 500))
+}
+
+/// Recover generated image payloads from persisted tool results for history rehydration.
+pub fn tool_generated_image_for_display(
+    tool_name: &str,
+    result: &str,
+) -> Option<crate::tools::execute::GeneratedImageInfo> {
+    let unwrapped =
+        ironclaw_safety::SafetyLayer::unwrap_tool_output(result).unwrap_or_else(|| result.to_string());
+    crate::tools::execute::extract_generated_image_info(tool_name, &unwrapped)
+}
+
 /// Parse tool call summary JSON objects into `ToolCallInfo` structs.
 fn parse_tool_call_infos(calls: &[serde_json::Value]) -> Vec<ToolCallInfo> {
     calls
         .iter()
-        .map(|c| ToolCallInfo {
-            name: c["name"].as_str().unwrap_or("unknown").to_string(),
-            has_result: c.get("result_preview").is_some_and(|v| !v.is_null()),
-            has_error: c.get("error").is_some_and(|v| !v.is_null()),
-            result_preview: c["result_preview"].as_str().map(String::from),
-            error: c["error"].as_str().map(tool_error_for_display),
-            rationale: c["rationale"].as_str().map(String::from),
+        .map(|c| {
+            let name = c["name"].as_str().unwrap_or("unknown").to_string();
+            let raw_result = c
+                .get("result")
+                .and_then(|v| v.as_str())
+                .or_else(|| c["result_preview"].as_str());
+            let derived_image = raw_result.and_then(|s| tool_generated_image_for_display(&name, s));
+            ToolCallInfo {
+                name: name.clone(),
+                has_result: c
+                    .get("result")
+                    .or_else(|| c.get("result_preview"))
+                    .is_some_and(|v| !v.is_null()),
+                has_error: c.get("error").is_some_and(|v| !v.is_null()),
+                result_preview: raw_result.map(|s| tool_result_preview_for_display(&name, s)),
+                image_data_url: c["image_data_url"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| derived_image.as_ref().map(|image| image.data_url.clone())),
+                image_path: c["image_path"]
+                    .as_str()
+                    .map(String::from)
+                    .or_else(|| derived_image.as_ref().and_then(|image| image.path.clone())),
+                error: c["error"].as_str().map(tool_error_for_display),
+                rationale: c["rationale"].as_str().map(String::from),
+            }
         })
         .collect()
 }
@@ -184,6 +221,124 @@ mod tests {
         assert_eq!(turns[0].tool_calls[1].name, "http");
         assert!(turns[0].tool_calls[1].has_error);
         assert_eq!(turns[0].response.as_deref(), Some("Done"));
+    }
+
+    #[test]
+    fn test_build_turns_with_generated_image_tool_call() {
+        let tc_json = serde_json::json!([{
+            "name": "image_generate",
+            "result_preview": "<tool_output name=\"image_generate\">\n\"{\\\"type\\\":\\\"image_generated\\\",\\\"media_type\\\":\\\"image/png\\\",\\\"size\\\":\\\"1024x1024\\\",\\\"data\\\":\\\"data:image/png;base64,abc123\\\"}\"\n</tool_output>",
+            "image_data_url": "data:image/png;base64,abc123",
+            "image_path": "images/cat.png"
+        }]);
+        let messages = vec![
+            make_msg("user", "Draw", 0),
+            make_msg("tool_calls", &tc_json.to_string(), 500),
+            make_msg("assistant", "Done", 1000),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(
+            turns[0].tool_calls[0].image_data_url.as_deref(),
+            Some("data:image/png;base64,abc123")
+        );
+        assert_eq!(
+            turns[0].tool_calls[0].image_path.as_deref(),
+            Some("images/cat.png")
+        );
+        assert!(
+            turns[0].tool_calls[0]
+                .result_preview
+                .as_deref()
+                .is_some_and(|preview| preview.contains("image_generated"))
+        );
+        assert!(
+            turns[0].tool_calls[0]
+                .result_preview
+                .as_deref()
+                .is_some_and(|preview| !preview.contains("data:image/png;base64,abc123"))
+        );
+    }
+
+    #[test]
+    fn test_build_turns_extracts_generated_image_from_legacy_result_preview() {
+        let tc_json = serde_json::json!([{
+            "name": "image_generate",
+            "result_preview": "<tool_output name=\"image_generate\">\n\"{\\\"type\\\":\\\"image_generated\\\",\\\"media_type\\\":\\\"image/png\\\",\\\"size\\\":\\\"1024x1024\\\",\\\"path\\\":\\\"images/cat.png\\\",\\\"data\\\":\\\"data:image/png;base64,abc123\\\"}\"\n</tool_output>"
+        }]);
+        let messages = vec![
+            make_msg("user", "Draw", 0),
+            make_msg("tool_calls", &tc_json.to_string(), 500),
+            make_msg("assistant", "Done", 1000),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(
+            turns[0].tool_calls[0].image_data_url.as_deref(),
+            Some("data:image/png;base64,abc123")
+        );
+        assert_eq!(
+            turns[0].tool_calls[0].image_path.as_deref(),
+            Some("images/cat.png")
+        );
+        assert!(
+            turns[0].tool_calls[0]
+                .result_preview
+                .as_deref()
+                .is_some_and(|preview| preview.contains("image_generated"))
+        );
+        assert!(
+            turns[0].tool_calls[0]
+                .result_preview
+                .as_deref()
+                .is_some_and(|preview| !preview.contains("data:image/png;base64,abc123"))
+        );
+    }
+
+    #[test]
+    fn test_build_turns_prefers_full_result_over_truncated_result_preview() {
+        let full_result = "<tool_output name=\"image_generate\">\n\"{\\\"type\\\":\\\"image_generated\\\",\\\"media_type\\\":\\\"image/png\\\",\\\"size\\\":\\\"1024x1024\\\",\\\"path\\\":\\\"images/cat.png\\\",\\\"data\\\":\\\"data:image/png;base64,abc123\\\"}\"\n</tool_output>";
+        let tc_json = serde_json::json!([{
+            "name": "image_generate",
+            "result": full_result,
+            "result_preview": "<tool_output name=\"image_generate\">\n\"{\\\"type\\\":\\\"image_generated\\\",\\\"media_type\\\":\\\"image/png\\\""
+        }]);
+        let messages = vec![
+            make_msg("user", "Draw", 0),
+            make_msg("tool_calls", &tc_json.to_string(), 500),
+            make_msg("assistant", "Done", 1000),
+        ];
+
+        let turns = build_turns_from_db_messages(&messages);
+
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].tool_calls.len(), 1);
+        assert_eq!(
+            turns[0].tool_calls[0].image_data_url.as_deref(),
+            Some("data:image/png;base64,abc123")
+        );
+        assert_eq!(
+            turns[0].tool_calls[0].image_path.as_deref(),
+            Some("images/cat.png")
+        );
+        assert!(
+            turns[0].tool_calls[0]
+                .result_preview
+                .as_deref()
+                .is_some_and(|preview| preview.contains("image_generated"))
+        );
+        assert!(
+            turns[0].tool_calls[0]
+                .result_preview
+                .as_deref()
+                .is_some_and(|preview| !preview.contains("data:image/png;base64,abc123"))
+        );
     }
 
     #[test]

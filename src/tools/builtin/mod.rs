@@ -72,3 +72,69 @@ pub(crate) fn media_type_from_path(path: &str) -> String {
         .unwrap_or("image/jpeg")
         .to_string()
 }
+
+/// Best-effort image media type detection from base64-encoded bytes.
+///
+/// The image generation APIs used by built-in tools don't always return an
+/// explicit MIME type, so inspect a short decoded prefix and fall back to PNG.
+pub(crate) fn media_type_from_base64_data(b64: &str) -> &'static str {
+    use base64::Engine;
+
+    let prefix_len = b64.len().min(128);
+    let prefix_len = prefix_len - (prefix_len % 4);
+    if prefix_len == 0 {
+        return "image/png";
+    }
+
+    let decoded = match base64::engine::general_purpose::STANDARD.decode(&b64[..prefix_len]) {
+        Ok(bytes) => bytes,
+        Err(_) => return "image/png",
+    };
+
+    if decoded.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if decoded.starts_with(b"GIF87a") || decoded.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if decoded.starts_with(b"RIFF") && decoded.get(8..12) == Some(b"WEBP".as_slice()) {
+        "image/webp"
+    } else {
+        "image/png"
+    }
+}
+
+/// Build a MiniMax image generation endpoint from a provider base URL.
+///
+/// IronClaw configs may point either at the provider root
+/// (`https://api.minimaxi.com`) or the versioned API base
+/// (`https://api.minimaxi.com/v1`). Normalize both to the same endpoint.
+pub(crate) fn minimax_image_generation_url(base_url: &str) -> String {
+    let trimmed = base_url.trim_end_matches('/');
+    if trimmed.ends_with("/v1") {
+        format!("{trimmed}/image_generation")
+    } else {
+        format!("{trimmed}/v1/image_generation")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::minimax_image_generation_url;
+
+    #[test]
+    fn minimax_image_generation_url_accepts_versioned_base() {
+        assert_eq!(
+            minimax_image_generation_url("https://api.minimaxi.com/v1"),
+            "https://api.minimaxi.com/v1/image_generation"
+        );
+    }
+
+    #[test]
+    fn minimax_image_generation_url_accepts_root_base() {
+        assert_eq!(
+            minimax_image_generation_url("https://api.minimaxi.com"),
+            "https://api.minimaxi.com/v1/image_generation"
+        );
+    }
+}

@@ -1329,8 +1329,7 @@ chatMessagesEl.addEventListener('copy', (e) => {
   e.clipboardData.setData('text/plain', text);
 });
 
-function addGeneratedImage(dataUrl, path) {
-  const container = document.getElementById('chat-messages');
+function createGeneratedImageCard(dataUrl, path) {
   const card = document.createElement('div');
   card.className = 'generated-image-card';
 
@@ -1348,6 +1347,12 @@ function addGeneratedImage(dataUrl, path) {
     card.appendChild(pathLabel);
   }
 
+  return card;
+}
+
+function addGeneratedImage(dataUrl, path) {
+  const container = document.getElementById('chat-messages');
+  const card = createGeneratedImageCard(dataUrl, path);
   container.appendChild(card);
   container.scrollTop = container.scrollHeight;
 }
@@ -3079,6 +3084,9 @@ function createToolCallsSummaryElement(toolCalls) {
       preview.className = 'tool-call-preview';
       preview.textContent = tc.result_preview;
       item.appendChild(preview);
+    }
+    if (tc.image_data_url) {
+      item.appendChild(createGeneratedImageCard(tc.image_data_url, tc.image_path));
     }
     if (tc.error) {
       const errDiv = document.createElement('div');

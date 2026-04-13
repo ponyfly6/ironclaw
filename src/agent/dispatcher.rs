@@ -1101,45 +1101,27 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                         .into())
                     });
 
-                    // Detect image generation sentinel
-                    let is_image_sentinel = if let Ok(ref output) = tool_result
-                        && matches!(tc.name.as_str(), "image_generate" | "image_edit")
-                    {
-                        if let Ok(sentinel) = serde_json::from_str::<serde_json::Value>(output)
-                            && sentinel.get("type").and_then(|v| v.as_str())
-                                == Some("image_generated")
-                        {
-                            let data_url = sentinel
-                                .get("data")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string();
-                            let path = sentinel
-                                .get("path")
-                                .and_then(|v| v.as_str())
-                                .map(String::from);
-                            if data_url.is_empty() {
-                                tracing::warn!(
-                                    "Image generation sentinel has empty data URL, skipping broadcast"
-                                );
-                            } else {
-                                let _ = self
-                                    .agent
-                                    .channels
-                                    .send_status(
-                                        &self.message.channel,
-                                        StatusUpdate::ImageGenerated { data_url, path },
-                                        &self.message.metadata,
-                                    )
-                                    .await;
-                            }
-                            true
-                        } else {
-                            false
-                        }
+                    // Detect image generation sentinel.
+                    let generated_image = if let Ok(ref output) = tool_result {
+                        crate::tools::execute::extract_generated_image_info(&tc.name, output)
                     } else {
-                        false
+                        None
                     };
+                    if let Some(ref image) = generated_image {
+                        let _ = self
+                            .agent
+                            .channels
+                            .send_status(
+                                &self.message.channel,
+                                StatusUpdate::ImageGenerated {
+                                    data_url: image.data_url.clone(),
+                                    path: image.path.clone(),
+                                },
+                                &self.message.metadata,
+                            )
+                            .await;
+                    }
+                    let is_image_sentinel = generated_image.is_some();
 
                     // Send ToolResult preview
                     if !is_image_sentinel
@@ -1195,6 +1177,13 @@ impl<'a> LoopDelegate for ChatDelegate<'a> {
                                     &tc.id,
                                     serde_json::json!(result_content),
                                 );
+                                if let Some(image) = generated_image.clone() {
+                                    turn.record_generated_image_for(
+                                        &tc.id,
+                                        image.data_url,
+                                        image.path,
+                                    );
+                                }
                             }
                         }
                     }

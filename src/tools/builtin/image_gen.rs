@@ -5,6 +5,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 use crate::context::JobContext;
+use crate::tools::builtin::{media_type_from_base64_data, minimax_image_generation_url};
 use crate::tools::{Tool, ToolError, ToolOutput};
 
 /// Tool for generating images using FLUX or compatible image generation APIs.
@@ -40,6 +41,14 @@ struct ImageGenData {
     url: Option<String>,
 }
 
+#[derive(Debug, Serialize)]
+struct MiniMaxImageGenRequest {
+    model: String,
+    prompt: String,
+    aspect_ratio: String,
+    response_format: String,
+}
+
 impl ImageGenerateTool {
     /// Create a new image generation tool.
     pub fn new(api_base_url: String, api_key: String, model: String) -> Self {
@@ -53,6 +62,90 @@ impl ImageGenerateTool {
             model,
             client,
         }
+    }
+
+    fn is_minimax_image_backend(&self) -> bool {
+        let base = self.api_base_url.to_ascii_lowercase();
+        let model = self.model.to_ascii_lowercase();
+        base.contains("minimax.io")
+            || base.contains("minimaxi.com")
+            || model == "image-01"
+            || model == "image-01-live"
+    }
+
+    fn minimax_aspect_ratio(size: &str) -> &'static str {
+        match size {
+            "1792x1024" => "16:9",
+            "1024x1792" => "9:16",
+            _ => "1:1",
+        }
+    }
+
+    async fn execute_minimax(
+        &self,
+        prompt: &str,
+        size: &str,
+        start: std::time::Instant,
+    ) -> Result<ToolOutput, ToolError> {
+        if prompt.len() > 1500 {
+            return Err(ToolError::InvalidParameters(
+                "Prompt exceeds MiniMax 1500 character limit".to_string(),
+            ));
+        }
+
+        let url = minimax_image_generation_url(&self.api_base_url);
+        let request_body = MiniMaxImageGenRequest {
+            model: self.model.clone(),
+            prompt: prompt.to_string(),
+            aspect_ratio: Self::minimax_aspect_ratio(size).to_string(),
+            response_format: "base64".to_string(),
+        };
+
+        let response = self
+            .client
+            .post(&url)
+            .bearer_auth(self.api_key.expose_secret())
+            .json(&request_body)
+            .send()
+            .await
+            .map_err(|e| {
+                ToolError::ExecutionFailed(format!("MiniMax image generation request failed: {e}"))
+            })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(ToolError::ExecutionFailed(format!(
+                "MiniMax image generation API returned {status}: {body}"
+            )));
+        }
+
+        let resp: serde_json::Value = response.json().await.map_err(|e| {
+            ToolError::ExecutionFailed(format!(
+                "Failed to parse MiniMax image generation response: {e}"
+            ))
+        })?;
+
+        let image_data = resp
+            .pointer("/data/image_base64/0")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed(
+                    "No image data in MiniMax image generation response".to_string(),
+                )
+            })?;
+
+        let media_type = media_type_from_base64_data(image_data);
+        let sentinel = serde_json::json!({
+            "type": "image_generated",
+            "data": format!("data:{};base64,{}", media_type, image_data),
+            "media_type": media_type,
+            "prompt": prompt,
+            "size": size,
+            "aspect_ratio": Self::minimax_aspect_ratio(size)
+        });
+
+        Ok(ToolOutput::text(sentinel.to_string(), start.elapsed()))
     }
 }
 
@@ -123,6 +216,10 @@ impl Tool for ImageGenerateTool {
             )));
         }
 
+        if self.is_minimax_image_backend() {
+            return self.execute_minimax(prompt, size, start).await;
+        }
+
         let url = format!(
             "{}/v1/images/generations",
             self.api_base_url.trim_end_matches('/')
@@ -164,12 +261,13 @@ impl Tool for ImageGenerateTool {
             .first()
             .and_then(|d| d.b64_json.as_deref())
             .ok_or_else(|| ToolError::ExecutionFailed("No image data in response".to_string()))?;
+        let media_type = media_type_from_base64_data(image_data);
 
         // Return sentinel JSON for image display
         let sentinel = serde_json::json!({
             "type": "image_generated",
-            "data": format!("data:image/png;base64,{}", image_data),
-            "media_type": "image/png",
+            "data": format!("data:{};base64,{}", media_type, image_data),
+            "media_type": media_type,
             "prompt": prompt,
             "size": size
         });
@@ -199,6 +297,19 @@ mod tests {
         let schema = tool.parameters_schema();
         assert!(schema["properties"]["prompt"].is_object());
         assert!(schema["properties"]["size"].is_object());
+    }
+
+    #[test]
+    fn detects_minimax_backend() {
+        let tool = ImageGenerateTool::new(
+            "https://api.minimaxi.com/v1".to_string(),
+            "test-key".to_string(),
+            "image-01".to_string(),
+        );
+        assert!(tool.is_minimax_image_backend());
+        assert_eq!(ImageGenerateTool::minimax_aspect_ratio("1024x1024"), "1:1");
+        assert_eq!(ImageGenerateTool::minimax_aspect_ratio("1792x1024"), "16:9");
+        assert_eq!(ImageGenerateTool::minimax_aspect_ratio("1024x1792"), "9:16");
     }
 
     #[tokio::test]

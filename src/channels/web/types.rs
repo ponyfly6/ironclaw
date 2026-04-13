@@ -76,6 +76,10 @@ pub struct ToolCallInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result_preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_data_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Agent's reasoning for choosing this tool.
     #[serde(skip_serializing_if = "Option::is_none")]

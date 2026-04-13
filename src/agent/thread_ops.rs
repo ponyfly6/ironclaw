@@ -950,6 +950,12 @@ impl Agent {
                     };
                     obj["result"] = serde_json::Value::String(full_result);
                 }
+                if let Some(ref data_url) = tc.image_data_url {
+                    obj["image_data_url"] = serde_json::Value::String(data_url.clone());
+                }
+                if let Some(ref path) = tc.image_path {
+                    obj["image_path"] = serde_json::Value::String(path.clone());
+                }
                 if let Some(ref error) = tc.error {
                     obj["error"] = serde_json::Value::String(truncate_preview(error, 200));
                 }

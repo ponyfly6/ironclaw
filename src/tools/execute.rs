@@ -130,13 +130,135 @@ pub fn process_tool_result(
     result: &Result<String, impl std::fmt::Display>,
 ) -> (String, ChatMessage) {
     let raw_content = match result {
-        Ok(output) => Cow::Borrowed(output.as_str()),
+        Ok(output) => summarize_image_tool_result(tool_name, output)
+            .map(Cow::Owned)
+            .unwrap_or_else(|| Cow::Borrowed(output.as_str())),
         Err(e) => Cow::Owned(format!("Tool '{}' failed: {}", tool_name, e)),
     };
     let sanitized = safety.sanitize_tool_output(tool_name, &raw_content);
     let content = safety.wrap_for_llm(tool_name, &sanitized.content);
     let message = ChatMessage::tool_result(tool_call_id, tool_name, content.clone());
     (content, message)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratedImageInfo {
+    pub data_url: String,
+    pub path: Option<String>,
+}
+
+pub fn summarize_image_tool_result(tool_name: &str, output: &str) -> Option<String> {
+    if !is_image_tool(tool_name) {
+        return None;
+    }
+
+    let sentinel = match parse_image_tool_sentinel(output) {
+        Some(sentinel) => sentinel,
+        None => return summarize_truncated_image_tool_result(output),
+    };
+    if sentinel.get("type").and_then(|v| v.as_str()) != Some("image_generated") {
+        return None;
+    }
+
+    let mut summary = serde_json::Map::new();
+    summary.insert(
+        "type".to_string(),
+        serde_json::Value::String("image_generated".to_string()),
+    );
+
+    if let Some(media_type) = sentinel.get("media_type").and_then(|v| v.as_str()) {
+        summary.insert(
+            "media_type".to_string(),
+            serde_json::Value::String(media_type.to_string()),
+        );
+    }
+    if let Some(size) = sentinel.get("size").and_then(|v| v.as_str()) {
+        summary.insert("size".to_string(), serde_json::Value::String(size.to_string()));
+    }
+    if let Some(aspect_ratio) = sentinel.get("aspect_ratio").and_then(|v| v.as_str()) {
+        summary.insert(
+            "aspect_ratio".to_string(),
+            serde_json::Value::String(aspect_ratio.to_string()),
+        );
+    }
+    if let Some(path) = sentinel.get("path").and_then(|v| v.as_str()) {
+        summary.insert("path".to_string(), serde_json::Value::String(path.to_string()));
+    }
+    if let Some(source_path) = sentinel.get("source_path").and_then(|v| v.as_str()) {
+        summary.insert(
+            "source_path".to_string(),
+            serde_json::Value::String(source_path.to_string()),
+        );
+    }
+    if let Some(note) = sentinel.get("note").and_then(|v| v.as_str()) {
+        summary.insert("note".to_string(), serde_json::Value::String(note.to_string()));
+    }
+
+    summary.insert(
+        "delivery".to_string(),
+        serde_json::Value::String(
+            "image sent to the user via channel event; base64 omitted from model context"
+                .to_string(),
+        ),
+    );
+
+    serde_json::to_string(&summary).ok()
+}
+
+pub fn extract_generated_image_info(tool_name: &str, output: &str) -> Option<GeneratedImageInfo> {
+    if !is_image_tool(tool_name) {
+        return None;
+    }
+
+    let sentinel = parse_image_tool_sentinel(output)?;
+    if sentinel.get("type").and_then(|v| v.as_str()) != Some("image_generated") {
+        return None;
+    }
+
+    let data_url = sentinel
+        .get("data")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let path = sentinel
+        .get("path")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+
+    Some(GeneratedImageInfo { data_url, path })
+}
+
+fn is_image_tool(tool_name: &str) -> bool {
+    matches!(tool_name, "image_generate" | "image_edit")
+}
+
+fn summarize_truncated_image_tool_result(output: &str) -> Option<String> {
+    if !output.contains("data:image/") {
+        return None;
+    }
+
+    let mut summary = serde_json::Map::new();
+    summary.insert(
+        "type".to_string(),
+        serde_json::Value::String("image_generated".to_string()),
+    );
+    summary.insert(
+        "delivery".to_string(),
+        serde_json::Value::String(
+            "legacy stored preview truncated; regenerate the image to restore history preview"
+                .to_string(),
+        ),
+    );
+    serde_json::to_string(&summary).ok()
+}
+
+fn parse_image_tool_sentinel(output: &str) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = serde_json::from_str(output).ok()?;
+    match parsed {
+        serde_json::Value::Object(_) => Some(parsed),
+        serde_json::Value::String(inner) => serde_json::from_str(&inner).ok(),
+        _ => None,
+    }
 }
 
 /// Execute a tool with safety checks, returning a string error (for container runtime).
@@ -501,5 +623,82 @@ mod tests {
         );
         assert!(content.contains("<\u{200B}/tool_output>"));
         assert_eq!(message.content, content);
+    }
+
+    #[test]
+    fn test_process_tool_result_summarizes_image_sentinel_for_llm() {
+        let safety = test_safety();
+        let result: Result<String, String> = Ok(
+            serde_json::json!({
+                "type": "image_generated",
+                "media_type": "image/jpeg",
+                "aspect_ratio": "1:1",
+                "size": "1024x1024",
+                "data": "data:image/jpeg;base64,abc123"
+            })
+            .to_string(),
+        );
+
+        let (content, _) = process_tool_result(&safety, "image_generate", "call_1", &result);
+
+        assert!(content.contains("image_generated"));
+        assert!(content.contains("image/jpeg"));
+        assert!(content.contains("1024x1024"));
+        assert!(content.contains("base64 omitted from model context"));
+        assert!(!content.contains("data:image/jpeg;base64,abc123"));
+    }
+
+    #[test]
+    fn test_process_tool_result_summarizes_stringified_image_sentinel_for_llm() {
+        let safety = test_safety();
+        let sentinel = serde_json::json!({
+            "type": "image_generated",
+            "media_type": "image/jpeg",
+            "aspect_ratio": "1:1",
+            "size": "1024x1024",
+            "data": "data:image/jpeg;base64,abc123"
+        });
+        let result: Result<String, String> =
+            Ok(serde_json::Value::String(sentinel.to_string()).to_string());
+
+        let (content, _) = process_tool_result(&safety, "image_generate", "call_1", &result);
+
+        assert!(content.contains("image_generated"));
+        assert!(content.contains("image/jpeg"));
+        assert!(content.contains("1024x1024"));
+        assert!(content.contains("base64 omitted from model context"));
+        assert!(!content.contains("data:image/jpeg;base64,abc123"));
+    }
+
+    #[test]
+    fn test_extract_generated_image_info_from_stringified_image_sentinel() {
+        let sentinel = serde_json::json!({
+            "type": "image_generated",
+            "media_type": "image/jpeg",
+            "path": "images/red-square.jpg",
+            "data": "data:image/jpeg;base64,abc123"
+        });
+
+        let info = extract_generated_image_info(
+            "image_generate",
+            &serde_json::Value::String(sentinel.to_string()).to_string(),
+        )
+        .expect("generated image info");
+
+        assert_eq!(info.data_url, "data:image/jpeg;base64,abc123");
+        assert_eq!(info.path.as_deref(), Some("images/red-square.jpg"));
+    }
+
+    #[test]
+    fn test_summarize_image_tool_result_handles_truncated_legacy_preview() {
+        let summary = summarize_image_tool_result(
+            "image_generate",
+            "\"{\\\"data\\\":\\\"data:image/png;base64,abc123",
+        )
+        .expect("legacy image summary");
+
+        assert!(summary.contains("image_generated"));
+        assert!(summary.contains("legacy stored preview truncated"));
+        assert!(!summary.contains("data:image/png;base64,abc123"));
     }
 }
